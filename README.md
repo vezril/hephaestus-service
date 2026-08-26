@@ -121,6 +121,19 @@ media toolchain probe passes.
   coordinated shutdown)
 - `404` for any unknown route
 
+## Self-documenting API
+
+`GET /openapi.yaml` serves the hand-written OpenAPI 3.0 document straight out of the deployed
+artifact (so the running build always describes itself), and `GET /docs` renders it with Swagger
+UI. Neither route is gated on readiness — they answer `200` while `/health` reports `DOWN`, which
+is precisely when they are most useful.
+
+The HTTP surface is operational only. Hephaestus is queue-driven, so the specification also
+documents the **asynchronous** contracts — `ProcessMediaJob` in, `MediaProcessed` / `MediaFailed`
+out — plus the Apollo/HermesMQ dependencies, the content-addressed storage layout, and the failure
+semantics (a terminal failure publishes `MediaFailed`; a retriable one publishes nothing and is
+left unacknowledged for redelivery).
+
 ## AI Usage Disclaimer
 
 This project is developed with an AI-assisted SDLC agent team under human review. The agents
