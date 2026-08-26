@@ -17,11 +17,11 @@ import me.cference.hephaestus.report.{HermesResultPublisher, HermesResultSink}
 import me.cference.hephaestus.storage.StorageKey
 import me.cference.hermesmq.client.{HermesClient, ReceivedMessage}
 import me.cference.hermesmq.domain.{SubscriptionId, TopicId}
+import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.actor.typed.{ActorSystem, DispatcherSelector}
 import org.apache.pekko.grpc.GrpcClientSettings
 import org.apache.pekko.stream.scaladsl.FileIO
-import org.apache.pekko.NotUsed
 import org.scalatest.concurrent.{Eventually, ScalaFutures}
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Seconds, Span}
@@ -142,11 +142,14 @@ final class MediaWorkerE2ESpec
     consumer.start()
 
   override def afterAll(): Unit =
-    if consumer != null then Await.ready(consumer.drain(), 30.seconds)
-    if apollo != null then Await.ready(apollo.close(), 15.seconds)
-    if system != null then
-      system.terminate()
-      Await.ready(system.whenTerminated, 30.seconds)
+    // The fields are `uninitialized` until beforeAll runs; Option(...) guards a teardown that
+    // fires before setup completed (e.g. a container failed to start) without a null literal.
+    Option(consumer).foreach(c => Await.ready(c.drain(), 30.seconds))
+    Option(apollo).foreach(a => Await.ready(a.close(), 15.seconds))
+    Option(system).foreach { s =>
+      s.terminate()
+      Await.ready(s.whenTerminated, 30.seconds)
+    }
     containers.stop()
 
   // --- helpers ---------------------------------------------------------------
