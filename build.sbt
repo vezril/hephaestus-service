@@ -72,6 +72,9 @@ lazy val logstashEncoderVersion = "8.0"
 // collectors (hotspot), and the text exposition renderer. Pinned to match apollo-storage so the
 // constellation shares one metrics stack. All three artifacts are public (no read:packages token).
 lazy val prometheusVersion = "0.16.0"
+// SnakeYAML (test-only, add-service-docs): parses the served OpenAPI document in the docs route
+// tests so the shipped spec is verified to be real YAML, not just a string that looks like it.
+lazy val snakeyamlVersion = "2.3"
 
 // The Apollo gRPC contract is consumed as the published Lexicon stubs, not a local .proto
 // (add-apollo-io). GitHub Packages requires auth even for public reads: use a read:packages
@@ -160,6 +163,9 @@ lazy val server = (project in file("server"))
       "org.apache.pekko" %% "pekko-actor-testkit-typed" % pekkoVersion % Test,
       "org.apache.pekko" %% "pekko-http-testkit" % pekkoHttpVersion % Test,
       "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
+      // Parses the SERVED openapi.yaml in the docs route tests (add-service-docs), so a malformed
+      // or drifted spec resource fails the suite rather than shipping. Test-only; public artifact.
+      "org.yaml" % "snakeyaml" % snakeyamlVersion % Test,
       // End-to-end tier (add-e2e-integration): testcontainers-scala orchestrates the published
       // Apollo + Hermes images and their Postgres on a shared Docker network. Gated by the E2E
       // ScalaTag (see `Test / testOptions` below) — excluded from the default `sbt test`.
