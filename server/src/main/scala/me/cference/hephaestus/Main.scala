@@ -4,7 +4,7 @@ import com.typesafe.config.ConfigFactory
 import me.cference.hephaestus.apollo.ApolloClient
 import me.cference.hephaestus.build.BuildInfo
 import me.cference.hephaestus.config.{AppConfig, ConfigError}
-import me.cference.hephaestus.http.{HealthRoutes, HttpServer, MetricsRoutes}
+import me.cference.hephaestus.http.{DocsRoutes, HealthRoutes, HttpServer, MetricsRoutes}
 import me.cference.hephaestus.job.{HermesMessageSource, JobCodec, JobConsumer}
 import me.cference.hephaestus.media.{
   DerivativeSpec,
@@ -101,11 +101,14 @@ object Main:
     if toolchainReady then wireConsumer(cfg, apollo, recorder)
     else log.warn("Media toolchain degraded — job consumer NOT started (readiness stays DOWN)")
 
-    // Health is always served; /metrics is concatenated only when metrics are enabled (else it
-    // falls through to a sealed 404).
+    // Health and the self-documenting surface (/openapi.yaml + /docs) are always served; /metrics
+    // is concatenated only when metrics are enabled (else it falls through to a sealed 404). The
+    // docs routes are deliberately NOT gated on readiness — they are most useful when /health is
+    // DOWN. The spec is a classpath resource, so a missing one fails fast right here.
     val healthRoutes = HealthRoutes(BuildInfo.version, () => readiness.get())
+    val docsRoutes = DocsRoutes.fromResources().routes
     val routes: Route =
-      metricsRegistry.map(MetricsRoutes.apply).toList.foldLeft(healthRoutes)(_ ~ _)
+      metricsRegistry.map(MetricsRoutes.apply).toList.foldLeft(healthRoutes ~ docsRoutes)(_ ~ _)
 
     HttpServer.bind(routes, cfg.http.host, cfg.http.port).onComplete {
       case Success(binding: ServerBinding) =>

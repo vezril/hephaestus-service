@@ -1,0 +1,348 @@
+openapi: 3.0.3
+info:
+  title: Hephaestus — media worker
+  description: |
+    **The forge.** The stateless media worker of the Codex constellation. Hephaestus pulls
+    `ProcessMediaJob` messages from HermesMQ, reads the original from Apollo, forges derivatives
+    with **ffmpeg** and **libvips**, writes them back to Apollo content-addressed, and publishes
+    `MediaProcessed` / `MediaFailed`. It holds no durable state: durability is HermesMQ's
+    (redelivery), idempotency is content-addressing's (a redelivered job re-produces identical
+    bytes).
+
+    **Read this first: the HTTP surface below is NOT the interface.** Hephaestus is queue-driven.
+    Its HTTP surface is purely operational — a health probe, a Prometheus scrape, and these docs.
+    Nothing submits work over HTTP. The interface that matters is **asynchronous**, and OpenAPI
+    has no way to express it, so it is documented here as component schemas plus prose:
+
+    | Direction | Message | Carrier |
+    | --- | --- | --- |
+    | in | `ProcessMediaJob` | pulled from the **ingest** and **reprocess** subscriptions |
+    | out (success) | `MediaProcessed` | published to the **processed** topic |
+    | out (terminal failure) | `MediaFailed` | published to the **failed** topic |
+
+    **Lanes and topics are deployment configuration**, not part of the contract. The shipped
+    defaults in `application.conf` (each overridable by the environment variable named beside it)
+    are:
+
+    - `hephaestus.hermes.ingest-lane` = `media.ingest` (`HERMES_INGEST_LANE`)
+    - `hephaestus.hermes.reprocess-lane` = `media.reprocess` (`HERMES_REPROCESS_LANE`)
+    - `hephaestus.hermes.processed-topic` = `media.processed` (`HERMES_PROCESSED_TOPIC`)
+    - `hephaestus.hermes.failed-topic` = `media.failed` (`HERMES_FAILED_TOPIC`)
+
+    The two inbound lanes carry the **same** `ProcessMediaJob` shape; they differ only in priority.
+    The consumer drains `ingest` (new uploads) fully before it pulls `reprocess` (backfills), and
+    returns to trying `ingest` first after every pull, so a burst of uploads preempts a backfill.
+
+    **Wire format.** Messages travel as protobuf **canonical JSON** (the Lexicon
+    `codex.messages.v1` contracts, encoded with scalapb-json4s' default printer): field names are
+    **camelCase**, and a field sitting at its proto3 default (`0`, `""`, `false`, an empty list) is
+    **omitted** from the emitted JSON rather than written out. Consumers must treat an absent field
+    as that default. Published messages additionally carry `jobId` and `postId` as **message
+    attributes** for routing and observability.
+
+    **Upstream dependencies.**
+
+    - **Apollo** (object store) over **gRPC**, service `apollostorage.grpc.ObjectApi` — the
+      original is server-streamed in (md5-verified against the object header while streaming) and
+      each derivative is client-streamed back out, committed atomically on stream completion.
+      Configured by `hephaestus.apollo.endpoint` (`APOLLO_ENDPOINT`, default `apollostorage:8443`,
+      plaintext h2c), `hephaestus.apollo.media-bucket` (`APOLLO_MEDIA_BUCKET`, default `media`) and
+      a per-call deadline `hephaestus.apollo.deadline` (`APOLLO_DEADLINE`, default `30s`).
+    - **HermesMQ** (message queue) over **REST**, using its pull/ack client — pull a bounded batch
+      from a subscription, publish to a topic, ack by the opaque ack handles the pull returned.
+      Configured by `hephaestus.hermes.endpoint` (`HERMES_ENDPOINT`, default `hermesmq:8080`).
+
+    Neither dependency gates readiness: an Apollo or HermesMQ outage is a per-job transient, not a
+    service-down condition. Readiness reflects only the **media toolchain probe** (ffmpeg +
+    libvips) and coordinated shutdown.
+
+    **Storage layout.** Every key is derived from the **original's** md5 (32 lowercase hex chars),
+    sharded by its first two characters:
+
+    - derivative — `derivatives/<md5[0:2]>/<md5>/<name>` (e.g. `derivatives/ab/ab34…/thumb.webp`)
+    - original — `originals/<md5[0:2]>/<md5>.<ext>`
+
+    Hephaestus **only writes derivatives**. It reads the original at exactly the key the job's
+    `source.object` names; the `originals/…` form above is the convention the constellation uses
+    for that key. Derivative names are fixed by the plan: `thumb.webp`, `sample.webp`,
+    `720p.mp4`. Because the key is a pure function of the original's md5, a redelivered job
+    overwrites its own outputs byte-identically — re-processing is safe.
+
+    **Failure semantics — the part to get right.**
+
+    - **Success** ⇒ `MediaProcessed` is published to the processed topic, *then* the message is
+      acked.
+    - **Terminal failure** (unsupported type, corrupt input, a media-tool crash, a bad plan, a
+      terminal Apollo error such as `NOT_FOUND` or an md5 mismatch) ⇒ `MediaFailed` is published
+      with `retriable: false`, *then* the message is acked.
+    - **Retriable failure** (Apollo unavailable, deadline exceeded) ⇒ **nothing is published** and
+      the message is **left unacknowledged** so HermesMQ redelivers it. A retriable outcome never
+      produces a `MediaFailed`.
+    - **Undecodable message** (unparseable JSON, or a missing/blank required field) ⇒ terminal, but
+      there is no job to report on, so it is acked **without** publishing anything. Poison never
+      wedges a lane.
+
+    Consequently a published `MediaFailed` always carries `retriable: false`; the field exists in
+    the contract, and this worker never sets it true.
+
+    **Conventions**
+    - No authentication (LAN-only deployment; the network is the auth boundary). `/health` and
+      `/metrics` carry only operational telemetry, never media data.
+    - Unknown paths return `404` with no body envelope; there is no error-envelope schema, because
+      no operation here takes input that could be rejected.
+    - `/metrics` exists only while metrics are enabled (`hephaestus.metrics.enabled`,
+      `METRICS_ENABLED`, default `true`); when disabled the route is not installed and the path
+      `404`s.
+    - `/openapi.yaml` and `/docs` are **not gated on readiness** — they answer `200` even while
+      `/health` reports `DOWN`, which is exactly when they are most useful.
+    - `info.version` below tracks the documented contract, not the running build; `GET /health`
+      reports the deployed version.
+  version: 0.4.0
+servers:
+  - url: /
+    description: Direct (in-cluster or port-forward)
+tags:
+  - name: health
+  - name: ops
+  - name: docs
+  - name: async
+    description: >-
+      Not HTTP. The queue-carried message contracts, documented as component schemas — see
+      ProcessMediaJob, MediaProcessed and MediaFailed under Schemas.
+
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: Liveness/readiness
+      description: |
+        `200` with `status: UP` while ready; `503` with `status: DOWN` once readiness is withdrawn
+        (the media toolchain probe found ffmpeg or libvips missing/unusable, or coordinated
+        shutdown has begun). **Both statuses return the same body shape.**
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+              example: { status: UP, service: hephaestus, version: 0.4.0 }
+        "503":
+          description: Not ready (same body shape, status DOWN)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+              example: { status: DOWN, service: hephaestus, version: 0.4.0 }
+  /metrics:
+    get:
+      tags: [ops]
+      summary: Prometheus text exposition
+      description: |
+        The application registry rendered in Prometheus text exposition format; the response
+        content type is `text/plain; version=0.0.4`. Unauthenticated, like `/health`.
+
+        Beyond the standard JVM/process collectors, the registry carries:
+
+        | Metric | Type | Labels | Meaning |
+        | --- | --- | --- | --- |
+        | `build_info` | gauge | `version` | Always `1`; the deployed version rides as a label. |
+        | `readiness` | gauge | — | `1` when ready, else `0` — read at scrape time, so it mirrors `/health`. |
+        | `jobs_processed_total` | counter | `lane`, `outcome` | Jobs processed. `lane` ∈ {`ingest`, `reprocess`}; `outcome` ∈ {`success`, `terminal`, `retriable`}. |
+        | `job_processing_seconds` | histogram | `lane` | Per-job duration. Buckets: 0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300 s — CPU-heavy transcodes routinely exceed the client default's 10 s top bucket. |
+        | `jobs_inflight` | gauge | — | Jobs currently being processed. |
+
+        Label values are drawn from closed sets, so cardinality is bounded.
+      responses:
+        "200":
+          description: Prometheus 0.0.4 text format
+          content:
+            text/plain: { schema: { type: string } }
+        "404":
+          description: Metrics are disabled (`hephaestus.metrics.enabled = false`), so no route is installed
+  /openapi.yaml:
+    get:
+      tags: [docs]
+      summary: This specification
+      description: |
+        Served verbatim from the deployed artifact's classpath, so the running build always
+        describes itself. Not gated on readiness.
+      responses:
+        "200":
+          description: The OpenAPI 3.0 document
+          content:
+            application/yaml: { schema: { type: string } }
+  /docs:
+    get:
+      tags: [docs]
+      summary: Swagger UI
+      description: |
+        A minimal Swagger UI host page rendering the specification above. The spec URL on the page
+        is **relative** (`openapi.yaml`), so the page works both direct and behind a reverse-proxy
+        path prefix. The swagger-ui bundle itself loads from the unpkg CDN — the *viewer's* browser
+        fetches it, not the pod, so the cluster needs no egress; a viewer without internet gets an
+        unstyled page while `/openapi.yaml` stays fully self-contained. Not gated on readiness.
+      responses:
+        "200":
+          description: The HTML documentation page
+          content:
+            text/html: { schema: { type: string } }
+
+components:
+  schemas:
+    Health:
+      type: object
+      description: The `/health` body, identical in shape for `200` and `503`.
+      properties:
+        status: { type: string, enum: [UP, DOWN] }
+        service: { type: string, enum: [hephaestus] }
+        version: { type: string, description: The deployed build version (derived from the git tag) }
+
+    ObjectRef:
+      type: object
+      description: A reference to an object in Apollo.
+      properties:
+        bucket: { type: string, example: media }
+        object:
+          type: string
+          description: The object key within the bucket.
+          example: derivatives/ab/ab34cf00112233445566778899aabbcc/thumb.webp
+
+    ProcessMediaJob:
+      type: object
+      description: |
+        **Consumed** (not an HTTP body) from the ingest and reprocess subscriptions.
+
+        `jobId`, `postId`, `source.bucket`, `source.object`, `mediaType` and `contentType` are all
+        required and must be non-blank — a message missing any of them is terminal, acked without a
+        report. `jobId` is the idempotency key.
+
+        `want` scopes which derivatives are generated; the per-type plan constrains it further (a
+        transcode is only ever produced for video, and a sample is skipped when the source's long
+        edge does not exceed the sample threshold). Unrecognized `want` tokens are **ignored**, so a
+        producer may request a future kind without breaking an older worker. Recognized tokens:
+        `thumb`/`thumbnail` → thumbnail, `sample` → sample, `transcode`/`720p`/`preview` →
+        720p transcode.
+      properties:
+        jobId: { type: string, description: Idempotency key; echoed on the result and sent as a message attribute }
+        postId: { type: string, description: The Artemis post this media belongs to }
+        source: { $ref: "#/components/schemas/ObjectRef" }
+        mediaType:
+          type: string
+          description: >-
+            The declared family. Recognized: `image`, `video`, `animated` (also `animation`,
+            `gif`). Anything else falls back to `contentType`: `image/gif` ⇒ animated, another
+            `image/…` ⇒ image, a `video/…` ⇒ video. Neither resolving is a terminal
+            `unsupported_type` failure.
+          example: image
+        contentType: { type: string, description: MIME type of the original, example: image/png }
+        want:
+          type: array
+          description: Requested derivative kinds.
+          items: { type: string, enum: [thumb, thumbnail, sample, transcode, 720p, preview] }
+          example: [thumb, sample]
+
+    MediaMetadata:
+      type: object
+      description: |
+        Attributes extracted from the original. `width`/`height` are always present; the
+        video/animated-only fields are absent (not zero) for a still image. Note the Lexicon
+        contract carries **no** file-size field — Artemis computes object size on upload.
+      properties:
+        width: { type: integer, format: int32 }
+        height: { type: integer, format: int32 }
+        durationSeconds: { type: number, format: double, description: Video/animated only (ffprobe) }
+        fps: { type: number, format: double, description: Video/animated only (ffprobe) }
+        md5:
+          type: string
+          description: The verified md5 of the ORIGINAL — 32 lowercase hex chars; the content-addressing anchor.
+          example: ab34cf00112233445566778899aabbcc
+        filetype:
+          type: string
+          description: The detected container/format — the subtype of the job's `contentType` (e.g. `png` from `image/png`).
+          example: png
+        hasAudio: { type: boolean, description: Video/animated only }
+
+    Derivative:
+      type: object
+      description: One generated derivative and where it was stored.
+      properties:
+        kind:
+          type: string
+          description: >-
+            The stable wire token for the produced kind. Round-trips through the `want` decoder, so
+            a reported kind is one a producer could have requested.
+          enum: [thumb, sample, transcode]
+        ref: { $ref: "#/components/schemas/ObjectRef" }
+        width: { type: integer, format: int32, description: "Output width (aspect preserved, never upscaled)" }
+        height: { type: integer, format: int32 }
+        variant: { type: string, description: "Transcode only: `720p`" }
+        codec: { type: string, description: "Transcode only: `h264`" }
+
+    MediaProcessed:
+      type: object
+      description: |
+        **Published** to the processed topic when a job succeeds, immediately before the message is
+        acked. Carries `jobId`/`postId` as message attributes too.
+
+        Produced derivative files are fixed by the plan: a thumbnail (`thumb.webp`, long edge
+        `hephaestus.derivatives.thumbnail-px`, default 250), a sample (`sample.webp`, long edge
+        `hephaestus.derivatives.sample-px`, default 850 — emitted only when the source's long edge
+        exceeds `hephaestus.thresholds.sample-min-long-edge-px`, default 850), and — video only — a
+        `720p.mp4` h264 transcode.
+      properties:
+        jobId: { type: string }
+        postId: { type: string }
+        status: { type: string, description: Always `ok` on this topic., example: ok }
+        metadata: { $ref: "#/components/schemas/MediaMetadata" }
+        phash:
+          type: string
+          description: >-
+            A 64-bit DCT perceptual hash of the original raster (a video's poster frame), rendered
+            as 16 zero-padded lowercase hex chars. Near-duplicate detection compares Hamming
+            distance.
+          example: f0e1d2c3b4a59687
+        derivatives:
+          type: array
+          items: { $ref: "#/components/schemas/Derivative" }
+        specVersion:
+          type: integer
+          format: int32
+          description: >-
+            The derivative-spec version stamped on this result
+            (`hephaestus.derivatives.spec-version`, `DERIVATIVE_SPEC_VERSION`). Numeric — a
+            non-numeric configured value fails the service at startup. Artemis uses it to decide
+            what needs reprocessing.
+
+    JobError:
+      type: object
+      description: A structured job error.
+      properties:
+        code:
+          type: string
+          description: |
+            The stable classification token. Exhaustive over the worker's error ADT:
+
+            - `unsupported_type` — neither `mediaType` nor `contentType` resolved to image/animated/video; no tool ran.
+            - `corrupt_input` — a tool rejected otherwise valid-looking bytes.
+            - `tool_failed` — a media tool exited nonzero or emitted unparseable output.
+            - `plan_failed` — deriving a content-addressed key failed (a bad md5).
+            - `upstream` — an Apollo object-I/O failure (this is the only case that can be classified retriable, in which case nothing is published at all).
+            - `unexpected` — unclassified; conservatively terminal.
+          enum: [unsupported_type, corrupt_input, tool_failed, plan_failed, upstream, unexpected]
+        message: { type: string, description: Human-readable detail; not machine-parsed }
+
+    MediaFailed:
+      type: object
+      description: |
+        **Published** to the failed topic when a job fails **terminally**, immediately before the
+        message is acked. A *retriable* failure publishes nothing and leaves the message
+        unacknowledged for redelivery — so every `MediaFailed` this worker emits carries
+        `retriable: false`. Carries `jobId`/`postId` as message attributes too.
+      properties:
+        jobId: { type: string }
+        postId: { type: string }
+        error: { $ref: "#/components/schemas/JobError" }
+        retriable:
+          type: boolean
+          description: >-
+            Always `false` from this worker (and therefore omitted by the canonical-JSON encoding,
+            being the proto3 default). Retriable outcomes are redelivered, never reported.
